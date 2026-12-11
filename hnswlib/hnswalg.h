@@ -77,6 +77,16 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
     bool allow_replace_deleted_ = false;  // flag to replace deleted elements (marked as deleted) during insertions
     bool keep_pruned_ = false;  // fill link lists with connections discarded by the heuristic (build only)
+    // Redirect pruned edges (build only): when a full list re-prunes and drops node y, y is linked
+    // from its replacement (the new node, if it was kept) or from the closest kept neighbour with a
+    // free slot, so the dropped edge leaves a path through the list.
+    bool redirect_pruned_ = false;
+    mutable std::atomic<long> redirect_dropped_edges{0};   // edges removed by full-list re-pruning
+    mutable std::atomic<long> redirect_added{0};           // of those, re-attached below a kept node
+    mutable std::atomic<long> redirect_to_new_node{0};     // ... below the new node (the replacement)
+    mutable std::atomic<long> redirect_no_room{0};         // no kept node had a free slot
+    mutable std::atomic<long> redirect_lock_busy{0};       // targets skipped, locked by another thread
+    mutable std::atomic<long> redirect_distance_computations{0};
 
     std::mutex deleted_elements_lock;  // lock for deleted_elements
     std::unordered_set<tableint> deleted_elements;  // contains internal ids of deleted elements
@@ -643,6 +653,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
         }
 
+        // (dropped node, targets in order of preference), applied after the neighbour locks are released
+        std::vector<std::pair<tableint, std::vector<tableint>>> redirects;
         for (size_t idx = 0; idx < selectedNeighbors.size(); idx++) {
             std::unique_lock <std::mutex> lock(link_list_locks_[selectedNeighbors[idx]]);
 
@@ -692,6 +704,12 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                                                 dist_func_param_), data[j]);
                     }
 
+                    std::vector<tableint> old_list;
+                    if (redirect_pruned_) {
+                        old_list.assign(data, data + sz_link_list_other);
+                        old_list.push_back(cur_c);
+                    }
+
                     getNeighborsByHeuristic2(candidates, Mcurmax);
 
                     int indx = 0;
@@ -702,6 +720,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                     }
 
                     setListCount(ll_other, indx);
+                    if (redirect_pruned_)
+                        queueRedirects(old_list, data, indx, cur_c, redirects);
                     // Nearest K:
                     /*int indx = -1;
                     for (int j = 0; j < sz_link_list_other; j++) {
@@ -718,7 +738,78 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
         }
 
+        if (redirect_pruned_)
+            applyRedirects(redirects, cur_c, level, isUpdate);
         return next_closest_entry_point;
+    }
+
+
+    /* Dropped nodes of one re-pruned list and where to re-attach them. The new node cur_c replaces
+     * every old neighbour it pushed out and is tried first; then the kept nodes by distance to the
+     * dropped node. A dropped cur_c goes below the closest kept node with a free slot. */
+    void queueRedirects(const std::vector<tableint> &old_list, const tableint *kept, int n_kept, tableint cur_c,
+                        std::vector<std::pair<tableint, std::vector<tableint>>> &redirects) {
+        bool new_kept = std::find(kept, kept + n_kept, cur_c) != kept + n_kept;
+        for (tableint y : old_list) {
+            if (std::find(kept, kept + n_kept, y) != kept + n_kept)
+                continue;
+            redirect_dropped_edges++;
+            std::vector<std::pair<dist_t, tableint>> by_dist;
+            for (int j = 0; j < n_kept; j++) {
+                if (kept[j] == y || (new_kept && kept[j] == cur_c))
+                    continue;
+                by_dist.emplace_back(fstdistfunc_(getDataByInternalId(y), getDataByInternalId(kept[j]),
+                                                  dist_func_param_), kept[j]);
+            }
+            redirect_distance_computations += by_dist.size();
+            std::sort(by_dist.begin(), by_dist.end());
+            std::vector<tableint> targets;
+            if (new_kept && y != cur_c)
+                targets.push_back(cur_c);
+            for (auto &d : by_dist)
+                targets.push_back(d.second);
+            redirects.emplace_back(y, std::move(targets));
+        }
+    }
+
+
+    void applyRedirects(const std::vector<std::pair<tableint, std::vector<tableint>>> &redirects, tableint cur_c,
+                        int level, bool isUpdate) {
+        size_t Mcurmax = level ? maxM_ : maxM0_;
+        for (auto &r : redirects) {
+            tableint y = r.first;
+            bool done = false;
+            for (tableint t : r.second) {
+                if (t == y || level > element_levels_[t] || level > element_levels_[y])
+                    continue;
+                // addPoint holds the lock of cur_c for the whole insertion (not during an update)
+                std::unique_lock<std::mutex> lock(link_list_locks_[t], std::defer_lock);
+                if (t != cur_c || isUpdate) {
+                    if (!lock.try_lock()) {  // never wait: the holder may be waiting for one of ours
+                        redirect_lock_busy++;
+                        continue;
+                    }
+                }
+                linklistsizeint *ll = get_linklist_at_level(t, level);
+                size_t sz = getListCount(ll);
+                tableint *links = (tableint *)(ll + 1);
+                if (std::find(links, links + sz, y) != links + sz) {
+                    done = true;  // already linked
+                    break;
+                }
+                if (sz < Mcurmax) {
+                    links[sz] = y;
+                    setListCount(ll, sz + 1);
+                    redirect_added++;
+                    if (t == cur_c)
+                        redirect_to_new_node++;
+                    done = true;
+                    break;
+                }
+            }
+            if (!done)
+                redirect_no_room++;
+        }
     }
 
 

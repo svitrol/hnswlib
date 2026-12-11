@@ -224,6 +224,22 @@ class Index {
         appr_alg->keep_pruned_ = keep;
     }
 
+    void set_redirect_pruned(bool redirect) {
+        if (!appr_alg)
+            throw std::runtime_error("call init_index before set_redirect_pruned");
+        appr_alg->redirect_pruned_ = redirect;
+    }
+
+    py::dict redirect_stats() const {
+        return py::dict(
+            "dropped_edges"_a = (long)appr_alg->redirect_dropped_edges,
+            "added"_a = (long)appr_alg->redirect_added,
+            "to_new_node"_a = (long)appr_alg->redirect_to_new_node,
+            "no_room"_a = (long)appr_alg->redirect_no_room,
+            "lock_busy"_a = (long)appr_alg->redirect_lock_busy,
+            "distance_computations"_a = (long)appr_alg->redirect_distance_computations);
+    }
+
     size_t count_unreachable() const {
         size_t n = 0;
         for (char r : appr_alg->reachableFromEntry())
@@ -1090,6 +1106,8 @@ PYBIND11_PLUGIN(hnswlib) {
         .def("set_patience", &Index<float>::set_patience, py::arg("patience"), py::arg("threshold") = 100.0)
         .def("set_keep_pruned_connections", &Index<float>::set_keep_pruned_connections, py::arg("keep"))
         .def("count_unreachable", &Index<float>::count_unreachable)
+        .def("set_redirect_pruned", &Index<float>::set_redirect_pruned, py::arg("redirect"))
+        .def("redirect_stats", &Index<float>::redirect_stats)
         .def("set_num_threads", &Index<float>::set_num_threads, py::arg("num_threads"))
         .def("index_file_size", &Index<float>::indexFileSize)
         .def("save_index", &Index<float>::saveIndex, py::arg("path_to_index"))
