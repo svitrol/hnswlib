@@ -10,6 +10,8 @@
 #include <list>
 #include <memory>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace hnswlib {
 typedef unsigned int tableint;
@@ -77,6 +79,27 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
     bool allow_replace_deleted_ = false;  // flag to replace deleted elements (marked as deleted) during insertions
     bool keep_pruned_ = false;  // fill link lists with connections discarded by the heuristic (build only)
+    // Redirect pruned edges (build only): when a full list re-prunes and drops node y, y is linked
+    // from its replacement (the new node, if it was kept) or from the closest kept neighbour with a
+    // free slot, so the dropped edge leaves a path through the list.
+    bool redirect_pruned_ = false;
+    mutable std::atomic<long> redirect_dropped_edges{0};   // edges removed by full-list re-pruning
+    mutable std::atomic<long> redirect_added{0};           // of those, re-attached below a kept node
+    mutable std::atomic<long> redirect_to_new_node{0};     // ... below the new node (the replacement)
+    mutable std::atomic<long> redirect_no_room{0};         // no kept node had a free slot
+    mutable std::atomic<long> redirect_lock_busy{0};       // targets skipped, locked by another thread
+    mutable std::atomic<long> redirect_distance_computations{0};
+    // v2 switches (build only, inner-product space; all off by default)
+    // redirect_outlinks_: a redirected node y also gets up to this many out-links, taken from the
+    //   kept list of the node that dropped it (the replacement first, then by distance to y)
+    size_t redirect_outlinks_ = 0;
+    mutable std::atomic<long> redirect_outlinks_added{0};
+    // keep_pruned_cap_: keepPrunedConnections limited to this many extra links beyond the heuristic
+    size_t keep_pruned_cap_ = 0;
+    // angular_occlusion_: the heuristic's blocking test compares cosines instead of inner products
+    //   (candidates are still ranked by inner product); stops huge-norm nodes from blocking everything
+    bool angular_occlusion_ = false;
+    std::vector<float> norms_;  // cached vector norms for angular_occlusion_, NaN = not computed yet
 
     std::mutex deleted_elements_lock;  // lock for deleted_elements
     std::unordered_set<tableint> deleted_elements;  // contains internal ids of deleted elements
@@ -523,9 +546,35 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
+    /* ||v|| from the inner-product distance 1 - <v, v>, cached per node. */
+    float normOf(tableint id) {
+        if (id < norms_.size() && !std::isnan(norms_[id]))
+            return norms_[id];
+        float n = normOfData(getDataByInternalId(id));
+        if (id < norms_.size())
+            norms_[id] = n;
+        return n;
+    }
+
+
+    float normOfData(const void *v) const {
+        float ip = 1.0f - (float)fstdistfunc_(v, v, dist_func_param_);
+        return std::sqrt(std::max(ip, 1e-30f));
+    }
+
+
+    void enableAngularOcclusion(bool on) {
+        angular_occlusion_ = on;
+        norms_.assign(on ? max_elements_ : 0, std::numeric_limits<float>::quiet_NaN());
+    }
+
+
+    /* x_norm: norm of the node whose list is selected (needed by angular_occlusion_ only). */
     void getNeighborsByHeuristic2(
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> &top_candidates,
-        const size_t M) {
+        const size_t M, float x_norm = -1.0f) {
+        bool angular = angular_occlusion_ && x_norm > 0;
+        bool collect = keep_pruned_ || keep_pruned_cap_ > 0;
         if (top_candidates.size() < M) {
             return;
         }
@@ -551,16 +600,31 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                         fstdistfunc_(getDataByInternalId(second_pair.second),
                                         getDataByInternalId(curent_pair.second),
                                         dist_func_param_);
-                if (curdist < dist_to_query) {
+                if (angular) {
+                    // c blocked by s iff cos(c, s) > cos(c, x); ||c|| cancels out
+                    float ip_cs = 1.0f - (float)curdist, ip_cx = 1.0f - (float)dist_to_query;
+                    if (ip_cs / normOf(second_pair.second) > ip_cx / x_norm) {
+                        good = false;
+                        break;
+                    }
+                } else if (curdist < dist_to_query) {
                     good = false;
                     break;
                 }
             }
             if (good) {
                 return_list.push_back(curent_pair);
-            } else if (keep_pruned_) {
+            } else if (collect) {
                 pruned.push_back(curent_pair);
             }
+        }
+
+        // capped keepPrunedConnections: at most keep_pruned_cap_ discarded candidates on top
+        size_t fill_to = M;
+        if (!keep_pruned_ && keep_pruned_cap_ > 0)
+            fill_to = std::min(M, return_list.size() + keep_pruned_cap_);
+        for (size_t i = 0; !keep_pruned_ && keep_pruned_cap_ > 0 && i < pruned.size() && return_list.size() < fill_to; i++) {
+            return_list.push_back(pruned[i]);
         }
 
         // keepPrunedConnections (Malkov & Yashunin, Alg. 4): fill the free slots with the
@@ -602,7 +666,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         int level,
         bool isUpdate) {
         size_t Mcurmax = level ? maxM_ : maxM0_;
-        getNeighborsByHeuristic2(top_candidates, M_);
+        getNeighborsByHeuristic2(top_candidates, M_, angular_occlusion_ ? normOfData(data_point) : -1.0f);
         if (top_candidates.size() > M_)
             throw std::runtime_error("Should be not be more than M_ candidates returned by the heuristic");
 
@@ -643,6 +707,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
         }
 
+        // (dropped node, targets in order of preference), applied after the neighbour locks are released
+        std::vector<std::pair<tableint, std::vector<tableint>>> redirects;
         for (size_t idx = 0; idx < selectedNeighbors.size(); idx++) {
             std::unique_lock <std::mutex> lock(link_list_locks_[selectedNeighbors[idx]]);
 
@@ -692,7 +758,14 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                                                 dist_func_param_), data[j]);
                     }
 
-                    getNeighborsByHeuristic2(candidates, Mcurmax);
+                    std::vector<tableint> old_list;
+                    if (redirect_pruned_) {
+                        old_list.assign(data, data + sz_link_list_other);
+                        old_list.push_back(cur_c);
+                    }
+
+                    getNeighborsByHeuristic2(candidates, Mcurmax,
+                                             angular_occlusion_ ? normOf(selectedNeighbors[idx]) : -1.0f);
 
                     int indx = 0;
                     while (candidates.size() > 0) {
@@ -702,6 +775,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                     }
 
                     setListCount(ll_other, indx);
+                    if (redirect_pruned_)
+                        queueRedirects(old_list, data, indx, cur_c, redirects);
                     // Nearest K:
                     /*int indx = -1;
                     for (int j = 0; j < sz_link_list_other; j++) {
@@ -718,7 +793,110 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
         }
 
+        if (redirect_pruned_)
+            applyRedirects(redirects, cur_c, level, isUpdate);
         return next_closest_entry_point;
+    }
+
+
+    /* Dropped nodes of one re-pruned list and where to re-attach them. The new node cur_c replaces
+     * every old neighbour it pushed out and is tried first; then the kept nodes by distance to the
+     * dropped node. A dropped cur_c goes below the closest kept node with a free slot. */
+    void queueRedirects(const std::vector<tableint> &old_list, const tableint *kept, int n_kept, tableint cur_c,
+                        std::vector<std::pair<tableint, std::vector<tableint>>> &redirects) {
+        bool new_kept = std::find(kept, kept + n_kept, cur_c) != kept + n_kept;
+        for (tableint y : old_list) {
+            if (std::find(kept, kept + n_kept, y) != kept + n_kept)
+                continue;
+            redirect_dropped_edges++;
+            std::vector<std::pair<dist_t, tableint>> by_dist;
+            for (int j = 0; j < n_kept; j++) {
+                if (kept[j] == y || (new_kept && kept[j] == cur_c))
+                    continue;
+                by_dist.emplace_back(fstdistfunc_(getDataByInternalId(y), getDataByInternalId(kept[j]),
+                                                  dist_func_param_), kept[j]);
+            }
+            redirect_distance_computations += by_dist.size();
+            std::sort(by_dist.begin(), by_dist.end());
+            std::vector<tableint> targets;
+            if (new_kept && y != cur_c)
+                targets.push_back(cur_c);
+            for (auto &d : by_dist)
+                targets.push_back(d.second);
+            redirects.emplace_back(y, std::move(targets));
+        }
+    }
+
+
+    void applyRedirects(const std::vector<std::pair<tableint, std::vector<tableint>>> &redirects, tableint cur_c,
+                        int level, bool isUpdate) {
+        size_t Mcurmax = level ? maxM_ : maxM0_;
+        for (auto &r : redirects) {
+            tableint y = r.first;
+            bool done = false;
+            for (tableint t : r.second) {
+                if (t == y || level > element_levels_[t] || level > element_levels_[y])
+                    continue;
+                // addPoint holds the lock of cur_c for the whole insertion (not during an update)
+                std::unique_lock<std::mutex> lock(link_list_locks_[t], std::defer_lock);
+                if (t != cur_c || isUpdate) {
+                    if (!lock.try_lock()) {  // never wait: the holder may be waiting for one of ours
+                        redirect_lock_busy++;
+                        continue;
+                    }
+                }
+                linklistsizeint *ll = get_linklist_at_level(t, level);
+                size_t sz = getListCount(ll);
+                tableint *links = (tableint *)(ll + 1);
+                if (std::find(links, links + sz, y) != links + sz) {
+                    done = true;  // already linked
+                    break;
+                }
+                if (sz < Mcurmax) {
+                    links[sz] = y;
+                    setListCount(ll, sz + 1);
+                    redirect_added++;
+                    if (t == cur_c)
+                        redirect_to_new_node++;
+                    done = true;
+                    break;
+                }
+            }
+            if (!done) {
+                redirect_no_room++;
+            } else if (redirect_outlinks_ > 0) {
+                addRedirectOutlinks(y, r.second, cur_c, level, isUpdate);
+            }
+        }
+    }
+
+
+    /* The redirected node y gets up to redirect_outlinks_ out-links from the list that dropped it
+     * (candidates already ordered: the replacement first, then by distance to y). */
+    void addRedirectOutlinks(tableint y, const std::vector<tableint> &candidates, tableint cur_c, int level,
+                             bool isUpdate) {
+        size_t Mcurmax = level ? maxM_ : maxM0_;
+        std::unique_lock<std::mutex> lock(link_list_locks_[y], std::defer_lock);
+        if (y != cur_c || isUpdate) {
+            if (!lock.try_lock()) {
+                redirect_lock_busy++;
+                return;
+            }
+        }
+        linklistsizeint *ll = get_linklist_at_level(y, level);
+        size_t sz = getListCount(ll);
+        tableint *links = (tableint *)(ll + 1);
+        size_t added = 0;
+        for (tableint t : candidates) {
+            if (added >= redirect_outlinks_ || sz >= Mcurmax)
+                break;
+            if (t == y || level > element_levels_[t] || std::find(links, links + sz, t) != links + sz)
+                continue;
+            links[sz++] = t;
+            added++;
+        }
+        setListCount(ll, sz);
+        redirect_outlinks_added += added;
     }
 
 
@@ -745,6 +923,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         linkLists_ = linkLists_new;
 
         max_elements_ = new_max_elements;
+        if (angular_occlusion_)
+            norms_.resize(new_max_elements, std::numeric_limits<float>::quiet_NaN());
     }
 
     size_t indexFileSize() const {
@@ -1142,7 +1322,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 }
 
                 // Retrieve neighbours using heuristic and set connections.
-                getNeighborsByHeuristic2(candidates, layer == 0 ? maxM0_ : maxM_);
+                getNeighborsByHeuristic2(candidates, layer == 0 ? maxM0_ : maxM_,
+                                         angular_occlusion_ ? normOf(neigh) : -1.0f);
 
                 {
                     std::unique_lock <std::mutex> lock(link_list_locks_[neigh]);
